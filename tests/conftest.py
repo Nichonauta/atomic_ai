@@ -45,15 +45,25 @@ class FakeUpstream:
         """
         self.queue.append({"kind": "stream", "pieces": pieces or [], "tool_calls": tool_calls})
 
-    def _pop(self) -> dict[str, Any]:
-        if not self.queue:
-            raise AssertionError("FakeUpstream: no hay más respuestas programadas para esta request")
-        return self.queue.pop(0)
+    def _pop(self, kind: str) -> dict[str, Any]:
+        # Roteia por tipo de request (streaming -> próximo item "stream",
+        # completion -> próximo "completion"), preservando a ordem FIFO
+        # dentro de cada tipo. Sem isso, folhas em paralelo misturam as
+        # fases: o verificador (completion) de uma folha pode chegar antes
+        # do stream de outra e roubar o item errado da fila global — um
+        # artefato do fake, não do upstream real.
+        for i, item in enumerate(self.queue):
+            if item["kind"] == kind:
+                return self.queue.pop(i)
+        raise AssertionError(
+            f"FakeUpstream: no hay respuesta programada de tipo {kind!r} "
+            f"(quedan {[item['kind'] for item in self.queue]})"
+        )
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         self.received.append(payload)
-        programmed = self._pop()
+        programmed = self._pop("stream" if payload.get("stream") else "completion")
 
         if payload.get("stream"):
             body = self._build_sse_body(programmed)

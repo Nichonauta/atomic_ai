@@ -10,9 +10,11 @@ def _load(name: str) -> str:
 
 
 CALLER_SYSTEM_PREAMBLE = _load("caller_system_preamble")
-DECOMPOSITION_SYSTEM_PROMPT = _load("decomposition_system")
-DECOMPOSITION_USER_PROMPT = _load("decomposition_user")
+DAG_SYSTEM_PROMPT = _load("dag_system")
+DAG_USER_PROMPT = _load("dag_user")
 EXECUTE_ATOMIC_SYSTEM_PROMPT = _load("execute_atomic_system")
 EXECUTE_ATOMIC_USER_PROMPT = _load("execute_atomic_user")
 SYNTHESIS_SYSTEM_PROMPT = _load("synthesis_system")
 SYNTHESIS_USER_PROMPT = _load("synthesis_user")
+VERIFY_SYSTEM_PROMPT = _load("verifier_system")
+VERIFY_USER_PROMPT = _load("verifier_user")

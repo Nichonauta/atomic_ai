@@ -1,5 +1,5 @@
-from app.engine import GoalContext, TaskNode
-from app.session import SessionState, is_new_turn, is_valid_resume
+from app.engine import GoalContext, NodeState, TaskNode
+from app.session import SessionState, extract_tool_outputs, is_new_turn, is_valid_resume
 
 
 def _base_session(**overrides) -> SessionState:
@@ -37,6 +37,52 @@ def test_paused_in_synthesis_is_valid_resume_when_tool_output_present():
         pending_tool_calls=[{"id": "call_s1", "function": {"name": "verificar", "arguments": "{}"}}],
     )
     messages = [{"role": "user"}, {"role": "user"}, {"role": "tool", "tool_call_id": "call_s1", "content": "ok"}]
+    assert is_valid_resume(session, messages) is True
+    assert is_new_turn(session, messages) is False
+
+
+def _tc(call_id):
+    return {"id": call_id, "function": {"name": "f", "arguments": "{}"}}
+
+
+def test_v2_paused_nodes_require_all_pending_outputs():
+    # Dos hojas pausadas en paralelo (etapa 3): el resume solo es válido
+    # cuando llegan los resultados de AMBAS tool calls pendientes.
+    session = _base_session(
+        pending_phase="leaf",
+        pending_leaf_index=0,
+        pending_tool_calls=[_tc("call_1")],
+        node_states={
+            "n1": NodeState(node_id="n1", pending_tool_calls=[_tc("call_1")], status="paused"),
+            "n2": NodeState(node_id="n2", pending_tool_calls=[_tc("call_2")], status="paused"),
+        },
+    )
+    both = [
+        {"role": "user"}, {"role": "user"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "r1"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "r2"},
+    ]
+    only_one = both[:3]
+    assert is_valid_resume(session, both) is True
+    assert is_valid_resume(session, only_one) is False
+    assert is_new_turn(session, both) is False
+    assert extract_tool_outputs(session, both) == {"call_1": "r1", "call_2": "r2"}
+
+
+def test_v2_paused_nodes_without_legacy_pending_still_resume():
+    # Defensivo: node_states pausados mandan aunque pending_phase legado
+    # venga vacío (p. ej. vista legada ya limpiada en otra versión).
+    session = _base_session(
+        pending_phase=None,
+        pending_tool_calls=[],
+        node_states={
+            "n1": NodeState(node_id="n1", pending_tool_calls=[_tc("call_1")], status="paused"),
+        },
+    )
+    messages = [
+        {"role": "user"}, {"role": "user"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "r"},
+    ]
     assert is_valid_resume(session, messages) is True
     assert is_new_turn(session, messages) is False
 

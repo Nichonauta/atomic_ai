@@ -99,8 +99,15 @@ En Windows también puedes usar `run.bat`, que activa el entorno virtual y arran
 El proxy queda disponible en `http://127.0.0.1:8000` (o el host/puerto configurado), exponiendo:
 
 - `POST /v1/chat/completions` — endpoint principal, compatible con clientes OpenAI
-- `GET /v1/models` — lista el modelo configurado
+- `GET /v1/models` — lista los modelos virtuales de pipeline y el upstream configurado
 - `GET /healthz` — healthcheck
+
+El campo `model` del request selecciona el pipeline (el modelo real del upstream siempre es `UPSTREAM_MODEL` del `.env`):
+
+- `atomic-direct` — pass-through: una sola llamada al upstream por turno; el loop de herramientas lo conserva el agente del cliente (pensado para agentes de código).
+- `atomic-auto` — router heurístico local: direct por defecto; decompose solo con ≥3 entregas enumeradas no-de-código.
+- `atomic-decompose` — pipeline de descomposición: el planner emite un DAG plano de nodos atómicos con dependencias (`depends_on`) y criterio de aceptación; el scheduler ejecuta en paralelo los nodos independientes de cada nivel —también con tools: cada nodo guarda su propio estado de tool calls (sesión v2) y el nivel pausa emitiendo un solo `tool_calls` combinado, reanudando cada nodo con su resultado—; al terminar, cada nodo se verifica contra su criterio de aceptación y, si no cumple, se repara solo ese nodo con el motivo del verificador (hasta `MAX_NODE_REPAIRS` veces); la respuesta final se ensambla determinísticamente, sin llamada de síntesis (la síntesis queda solo como fallback ante resultados vacíos o con marca `[[NECESITA_HERRAMIENTA]]`). Cada nodo deja telemetría en el log (`node_verify`/`node_repair`/`node_done` con duración, veredicto, output_chars y tool_rounds).
+- Cualquier otro id (o ninguno): decompose, por compatibilidad con clientes ya configurados.
 
 Apunta cualquier cliente compatible con la API de OpenAI (SDK oficial, agentes de código, etc.) a esta URL como `base_url`.
 
@@ -112,9 +119,14 @@ Variables de entorno disponibles en `.env`:
 |---|---|---|
 | `UPSTREAM_BASE_URL` | URL base del modelo upstream | `https://api.deepseek.com` |
 | `UPSTREAM_API_KEY` | API key del upstream | *(vacío)* |
-| `UPSTREAM_MODEL` | Modelo a usar si el request no especifica uno | `deepseek-v4-flash` |
-| `MAX_DECOMPOSITION_DEPTH` | Profundidad máxima del árbol de subtareas | `3` |
+| `UPSTREAM_MODEL` | Modelo real enviado al upstream (el `model` del request solo selecciona el pipeline) | `deepseek-v4-flash` |
 | `MAX_TOOL_ROUNDS_PER_PHASE` | Límite de rondas de `tool_calls` por fase | `25` |
+| `MAX_DAG_NODES` | Máximo de nodos del DAG que emite el planner en modo decompose | `8` |
+| `MAX_LEAF_CONCURRENCY` | Hojas simultáneas por nivel del DAG (sin tools) | `4` |
+| `DECOMPOSITION_INCLUDE_CALLER_SYSTEM` | Si la Fase 1 (planner DAG) recibe el `caller_system` completo del cliente | `false` |
+| `VERIFY_NODES` | Si cada nodo se verifica contra su criterio de aceptación tras ejecutarse | `true` |
+| `MAX_NODE_REPAIRS` | Reparaciones por nodo cuando la verificación falla | `1` |
+| `VERIFIER_MAX_TOKENS` | Techo de tokens del veredicto del verificador | `512` |
 | `PROXY_HOST` / `PROXY_PORT` | Dirección donde escucha el proxy | `127.0.0.1:8000` |
 | `SESSION_TTL_SECONDS` | Tiempo de vida de una sesión pausada | `1800` |
 | `MAX_SESSIONS` | Máximo de sesiones en memoria | `200` |

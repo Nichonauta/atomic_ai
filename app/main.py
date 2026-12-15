@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -14,6 +16,7 @@ from . import sse
 from .config import settings
 from .content import split_content
 from .engine import AtomicDecompositionEngine, Event, GoalContext
+from .routing import VIRTUAL_MODELS, resolve_mode
 from .schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -33,6 +36,8 @@ from .session import (
 from .upstream import UpstreamClient, UpstreamError
 
 app = FastAPI(title="Atomic Decomposition Proxy")
+
+logger = logging.getLogger("atomic.routing")
 
 session_store = SessionStore(ttl_seconds=settings.session_ttl_seconds, max_sessions=settings.max_sessions)
 
@@ -161,6 +166,9 @@ async def _resolve_run(request: ChatCompletionRequest, client: UpstreamClient, r
         engine.pending_tool_calls = session.pending_tool_calls
         engine.pending_conversation = list(session.pending_conversation)
         engine.tool_round_count = session.tool_round_count
+        # Etapa 3: estado por nodo pausado; vacío en sesiones legadas (el
+        # engine migra pending_* global a un NodeState al reanudar).
+        engine.node_states = copy.deepcopy(session.node_states) if session.node_states else {}
         events = engine.resume(tool_outputs)
         return PreparedRun(
             engine=engine,
@@ -242,10 +250,98 @@ async def _persist_session(prepared: PreparedRun, *, paused: bool, final_content
         pending_tool_calls=engine.pending_tool_calls if paused else [],
         pending_conversation=list(engine.pending_conversation) if paused else [],
         tool_round_count=engine.tool_round_count if paused else 0,
+        # Solo los nodos efectivamente pausados (los done ya no necesitan
+        # estado); copia profunda para no compartir listas con el engine.
+        node_states=(
+            {
+                key: copy.deepcopy(state)
+                for key, state in engine.node_states.items()
+                if state.pending_tool_calls
+            }
+            if paused
+            else {}
+        ),
         turn_history=turn_history,
         lock=lock,
     )
     await session_store.save(state)
+
+
+async def _direct_completion(
+    request: ChatCompletionRequest, client: UpstreamClient, upstream_model: str
+) -> ChatCompletionResponse:
+    """Modo direct (pass-through): una sola llamada al upstream con los
+    mensajes tal cual los mandó el cliente — el loop de tools lo conserva
+    el agente del caller, sin descomposición ni síntesis."""
+    message = await client.complete_raw(
+        _serialize_messages(request),
+        model=upstream_model,
+        tools=request.tools,
+        tool_choice=request.tool_choice,
+        max_tokens=request.max_tokens,
+        temperature=request.temperature,
+        parallel_tool_calls=request.parallel_tool_calls,
+    )
+    tool_calls = message.get("tool_calls")
+    return ChatCompletionResponse(
+        model=upstream_model,
+        choices=[
+            Choice(
+                message=ResponseMessage(
+                    content=message.get("content"),
+                    reasoning_content=(
+                        message.get("reasoning_content")
+                        if settings.expose_reasoning_content
+                        else None
+                    ),
+                    tool_calls=tool_calls,
+                ),
+                finish_reason=(
+                    "tool_calls" if tool_calls else message.get("finish_reason") or "stop"
+                ),
+            )
+        ],
+    )
+
+
+async def _stream_direct_response(
+    request: ChatCompletionRequest, client: UpstreamClient, upstream_model: str
+) -> AsyncIterator[str]:
+    """Modo direct en streaming: reemite los deltas del upstream tal cual
+    (content / reasoning_content / tool_calls), sin tocarlos."""
+    model = upstream_model
+    chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+    yield sse.role_chunk(model, chunk_id)
+    finish_reason = "stop"
+    try:
+        async for chunk in client.stream_raw(
+            _serialize_messages(request),
+            model=model,
+            tools=request.tools,
+            tool_choice=request.tool_choice,
+            max_tokens=request.max_tokens,
+            temperature=request.temperature,
+            parallel_tool_calls=request.parallel_tool_calls,
+        ):
+            if chunk.get("finish_reason"):
+                finish_reason = chunk["finish_reason"]
+            delta = chunk.get("delta") or {}
+            filtered: dict[str, Any] = {}
+            if delta.get("content"):
+                filtered["content"] = delta["content"]
+            if settings.expose_reasoning_content and delta.get("reasoning_content"):
+                filtered["reasoning_content"] = delta["reasoning_content"]
+            if delta.get("tool_calls"):
+                filtered["tool_calls"] = delta["tool_calls"]
+            if filtered:
+                yield sse.raw_delta_chunk(model, filtered, chunk_id)
+    except UpstreamError as exc:
+        error_payload = {"error": {"message": str(exc), "type": "upstream_error"}}
+        yield f"data: {json.dumps(error_payload)}\n\n"
+        yield sse.done()
+        return
+    yield sse.final_chunk(model, chunk_id, finish_reason=finish_reason)
+    yield sse.done()
 
 
 @app.get("/healthz")
@@ -255,16 +351,63 @@ async def healthz() -> dict:
 
 @app.get("/v1/models")
 async def list_models() -> dict:
+    # Modelos virtuales de pipeline (atomic-direct/auto/decompose) + el
+    # modelo upstream real del .env (legacy: quien lo mande sigue yendo por
+    # el pipeline de descomposición, ver app/routing.py).
+    model_ids = [*VIRTUAL_MODELS]
+    if settings.upstream_model not in model_ids:
+        model_ids.append(settings.upstream_model)
     return {
         "object": "list",
-        "data": [{"id": settings.upstream_model, "object": "model", "owned_by": "atomic-proxy"}],
+        "data": [
+            {"id": model_id, "object": "model", "owned_by": "atomic-proxy"}
+            for model_id in model_ids
+        ],
     }
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: ChatCompletionRequest):
-    requested_model = request.model or settings.upstream_model
+    # O modelo REAL do upstream vem do .env (settings.upstream_model), não
+    # do campo "model" da requisição. O "model" do cliente agora só
+    # seleciona o pipeline (ver app/routing.py): atomic-direct =
+    # pass-through (o agente do caller conduz o loop de tools),
+    # atomic-auto = router heurístico local, atomic-decompose = pipeline de
+    # descomposición de siempre. Cualquier otro id cae en decompose por
+    # compatibilidad con clientes ya configurados.
+    upstream_model = settings.upstream_model
+    mode, reason = resolve_mode(request.model, request.messages, has_tools=bool(request.tools))
+    if reason == "tool_result":
+        # auto + turno que termina en resultados de tool: si hay una sesión
+        # pausada esperando esos resultados, la reanudación manda sobre el
+        # atajo heurístico (si no, sigue direct con el historial completo).
+        serialized = _serialize_messages(request)
+        paused_session = await session_store.find_matching(serialized)
+        if paused_session and is_valid_resume(paused_session, serialized):
+            mode, reason = "decompose", "paused_session_resume"
+    logger.info(
+        "route_decision mode=%s reason=%s requested_model=%s upstream_model=%s "
+        "stream=%s tools=%s messages=%d",
+        mode, reason, request.model, upstream_model,
+        request.stream, bool(request.tools), len(request.messages),
+    )
+
     client = UpstreamClient()
+    if mode == "direct":
+        if request.stream:
+            return StreamingResponse(
+                _stream_direct_response(request, client, upstream_model),
+                media_type="text/event-stream",
+            )
+        try:
+            return await _direct_completion(request, client, upstream_model)
+        except UpstreamError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={"error": {"message": str(exc), "type": "upstream_error"}},
+            )
+
+    requested_model = upstream_model
     prepared = await _resolve_run(request, client, requested_model)
     lock = prepared.resumed_session.lock if prepared.resumed_session else None
 

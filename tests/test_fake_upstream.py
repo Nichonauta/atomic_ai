@@ -1,3 +1,5 @@
+import logging
+
 from app.upstream import UpstreamClient
 
 
@@ -45,3 +47,28 @@ async def test_fake_upstream_stream_content_and_tool_calls(fake_upstream):
     assert tool_deltas[0]["function"]["name"] == "leer_archivo"
     assert finish_reasons[-1] == "tool_calls"
     assert len(fake_upstream.received) == 2
+
+
+async def test_complete_and_stream_log_timing(fake_upstream, caplog):
+    fake_upstream.queue_completion(content='{"atomic": true, "subtasks": []}')
+    fake_upstream.queue_stream(pieces=["hola"])
+
+    client = UpstreamClient()
+    with caplog.at_level(logging.INFO, logger="atomic.upstream"):
+        await client.complete(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            model="test-model",
+            json_mode=True,
+            max_tokens=512,
+        )
+        async for _ in client.stream_raw(
+            [{"role": "user", "content": "u"}], model="test-model"
+        ):
+            pass
+
+    assert "upstream_complete model=test-model duration_ms=" in caplog.text
+    assert "max_tokens=512" in caplog.text
+    assert "payload_chars=" in caplog.text
+    assert "upstream_stream model=test-model duration_ms=" in caplog.text
+    assert "ttft_ms=" in caplog.text
+    assert "chunks=" in caplog.text

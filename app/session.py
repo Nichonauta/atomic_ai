@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
-from .engine import GoalContext, TaskNode
+from .engine import GoalContext, NodeState, TaskNode
 
 
 def _message_digest(prev: str, message: dict[str, Any]) -> str:
@@ -49,6 +49,11 @@ class SessionState:
     pending_tool_calls: list[dict[str, Any]] = field(default_factory=list)
     pending_conversation: list[dict[str, Any]] = field(default_factory=list)
     tool_round_count: int = 0
+    # Etapa 3 (session v2): estado por nodo de las hojas pausadas en
+    # paralelo, claveado por node_id. Los pending_* de arriba quedan como
+    # vista legada (primer nodo pausado / síntesis) para compatibilidad;
+    # sesiones viejas sin node_states se migran al reanudar (ver engine).
+    node_states: dict[str, NodeState] = field(default_factory=dict)
     # Solo el contenido final de cada síntesis ya entregada en turnos previos
     # de esta misma conversación — nunca el reasoning_content interno, para
     # no filtrar la narración del proxy como si fuera diálogo real.
@@ -58,14 +63,24 @@ class SessionState:
 
     @property
     def pending_tool_call_ids(self) -> set[str]:
-        return {tc["id"] for tc in self.pending_tool_calls if tc.get("id")}
+        # Incluye legado (síntesis / primera hoja) + todos los nodos v2.
+        ids = {tc["id"] for tc in self.pending_tool_calls if tc.get("id")}
+        for state in self.node_states.values():
+            ids.update(tc["id"] for tc in state.pending_tool_calls if tc.get("id"))
+        return ids
+
+    @property
+    def has_paused_nodes(self) -> bool:
+        return any(s.pending_tool_calls for s in self.node_states.values())
 
 
 def is_valid_resume(session: SessionState, messages: list[dict[str, Any]]) -> bool:
     """True si `messages` extiende exactamente el checkpoint de `session` con
     los resultados de tool que esa sesión estaba esperando (en una hoja
     atómica o en la síntesis final — ambas quedan marcadas con pending_phase)."""
-    if session.pending_phase is None or not session.pending_tool_calls:
+    if session.pending_phase is None and not session.has_paused_nodes:
+        return False
+    if not session.pending_tool_call_ids:
         return False
     if len(messages) <= session.checkpoint_len:
         return False
@@ -80,7 +95,11 @@ def is_new_turn(session: SessionState, messages: list[dict[str, Any]]) -> bool:
     nuevo del caller sobre una conversación ya resuelta, no una reanudación
     de tool call. Permite sembrar el turno nuevo con turn_history en vez de
     reaplanar/redecomponer el historial crudo desde cero."""
-    return session.pending_phase is None and len(messages) > session.checkpoint_len
+    return (
+        session.pending_phase is None
+        and not session.has_paused_nodes
+        and len(messages) > session.checkpoint_len
+    )
 
 
 def extract_tool_outputs(session: SessionState, messages: list[dict[str, Any]]) -> dict[str, str]:
